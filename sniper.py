@@ -33,12 +33,6 @@ TARGET_URLS = [
 LOOPS = 4          # 4 checks per 5-minute workflow run (~1 check every 60s)
 INTERVAL_SEC = 60  # Seconds between each pass
 
-# Common JSON keys FirstCry / e-commerce APIs use for exact inventory
-STOCK_KEYS = {
-    "stockcount", "availablestock", "availableqty", "stockqty",
-    "inventory", "qty", "quantity", "maxqty", "stock", "availablequantity"
-}
-
 
 def load_seen():
     if os.path.exists(STATE_FILE):
@@ -75,71 +69,41 @@ def set_pincode(page, pincode):
         print(f"PIN setup skipped: {e}")
 
 
-def find_stock_in_json(obj):
-    """Recursively searches a JSON response for an integer stock count."""
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k.lower() in STOCK_KEYS:
-                if isinstance(v, int) and v >= 0:
-                    return v
-                if isinstance(v, str) and v.isdigit():
-                    return int(v)
-            res = find_stock_in_json(v)
-            if res is not None:
-                return res
-    elif isinstance(obj, list):
-        for item in obj:
-            res = find_stock_in_json(item)
-            if res is not None:
-                return res
+def extract_rqty_from_html(html, url):
+    """Extracts the exact Rqty for the specific product ID in the URL."""
+    pid_match = re.search(r"/(\d+)/product-detail", url)
+    if pid_match:
+        pid = pid_match.group(1)
+        block_match = re.search(rf'"{pid}"\s*:\s*\{{[^}}]*"Rqty"\s*:\s*(\d+)', html)
+        if block_match:
+            return int(block_match.group(1))
+        idx = html.find(f'"{pid}"')
+        if idx != -1:
+            snippet = html[idx : idx + 2000]
+            rqty_match = re.search(r'"Rqty"\s*:\s*(\d+)', snippet)
+            if rqty_match:
+                return int(rqty_match.group(1))
+
+    fallback = re.search(r'"Rqty"\s*:\s*(\d+)', html)
+    if fallback:
+        return int(fallback.group(1))
     return None
 
 
 def check_product_in_stock(page, url):
-    captured_stock = {"count": None}
-
-    def handle_response(response):
-        # Only inspect JSON API responses from FirstCry
-        if captured_stock["count"] is not None:
-            return
-        if "firstcry.com" not in response.url:
-            return
-        content_type = response.headers.get("content-type", "")
-        if "application/json" not in content_type and "text/plain" not in content_type:
-            return
-        try:
-            data = response.json()
-            found = find_stock_in_json(data)
-            if found is not None:
-                captured_stock["count"] = found
-        except Exception:
-            pass
-
-    page.on("response", handle_response)
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=25000)
-        page.wait_for_timeout(2000)
-    finally:
-        page.remove_listener("response", handle_response)
+    page.goto(url, wait_until="domcontentloaded", timeout=25000)
+    page.wait_for_timeout(1500)
 
     body_text = page.locator("body").inner_text().upper()
     title = (page.title() or url).split("|")[0].strip()
-
-    # Fallback: check embedded page scripts if network JSON didn't expose it
-    if captured_stock["count"] is None:
-        html = page.content()
-        match = re.search(
-            r'"(?:StockCount|AvailableQty|AvailableStock|stockCount|Inventory|Qty)"\s*:\s*(\d+)',
-            html,
-        )
-        if match:
-            captured_stock["count"] = int(match.group(1))
 
     if any(x in body_text for x in ["OUT OF STOCK", "NOTIFY ME", "CURRENTLY UNAVAILABLE", "NO PRODUCT FOUND"]):
         return False, title, 0
 
     if "ADD TO CART" in body_text or "BUY NOW" in body_text:
-        return True, title, captured_stock["count"]
+        html = page.content()
+        stock_count = extract_rqty_from_html(html, url)
+        return True, title, stock_count
 
     return False, title, 0
 
@@ -155,7 +119,12 @@ def run_sniper():
         page = context.new_page()
 
         # Block images, media, and fonts for ultra-fast page loads
-        page.route("**/*", lambda route: route.abort() if route.request.resource_type in ["image", "media", "font"] else route.continue_())
+        page.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ["image", "media", "font"]
+            else route.continue_(),
+        )
 
         # Set PIN code once on the first URL
         if TARGET_URLS:
@@ -193,7 +162,6 @@ def run_sniper():
             previously_seen = currently_in_stock
             save_seen(previously_seen)
 
-            # Sleep only for the remaining time in the 60-second window
             if loop_idx < LOOPS:
                 elapsed = time.time() - loop_start
                 sleep_time = max(5, INTERVAL_SEC - elapsed)
