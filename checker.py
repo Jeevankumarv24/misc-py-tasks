@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from urllib.parse import urljoin
 import requests
 from playwright.sync_api import sync_playwright
@@ -21,6 +22,11 @@ BRAND_KEYWORDS = [
     "f1", "formula 1", "williams", "red bull", "mustang", "corvette",
     "car culture", "team transport", "boulevard", "premium", "silver series"
 ]
+
+STOCK_KEYS = {
+    "stockcount", "availablestock", "availableqty", "stockqty",
+    "inventory", "qty", "quantity", "maxqty", "stock", "availablequantity"
+}
 
 
 def load_seen():
@@ -46,7 +52,6 @@ def send_telegram(message):
 
 def set_pincode(page, pincode):
     try:
-        # Target the visible "Enter Pin Code" / "Enter Pincode" input directly
         pin_input = page.locator('input[placeholder*="Pin" i]').first
         if pin_input.count() > 0 and pin_input.is_visible():
             pin_input.fill(pincode)
@@ -67,11 +72,9 @@ def load_all_products(page):
     stagnant_rounds = 0
 
     for _ in range(30):  # Max 30 scroll rounds (~600 items capacity)
-        # Scroll to the bottom of the page
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         page.wait_for_timeout(1500)
 
-        # Click "View More Products" / "Load More" if FirstCry shows a button
         load_more = page.locator('text=/View More|Load More/i').first
         if load_more.count() > 0 and load_more.is_visible():
             try:
@@ -83,15 +86,80 @@ def load_all_products(page):
         current_count = page.locator(".list_block").count()
         if current_count == prev_count:
             stagnant_rounds += 1
-            if stagnant_rounds >= 3:  # Stop after 3 consecutive scrolls with no new items
+            if stagnant_rounds >= 3:
                 break
         else:
             stagnant_rounds = 0
             prev_count = current_count
 
 
+def find_stock_in_json(obj):
+    """Recursively searches a JSON response for an integer stock count."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.lower() in STOCK_KEYS:
+                if isinstance(v, int) and v >= 0:
+                    return v
+                if isinstance(v, str) and v.isdigit():
+                    return int(v)
+            res = find_stock_in_json(v)
+            if res is not None:
+                return res
+    elif isinstance(obj, list):
+        for item in obj:
+            res = find_stock_in_json(item)
+            if res is not None:
+                return res
+    return None
+
+
+def fetch_exact_stock(page, url):
+    """Opens a product page briefly to intercept its exact stock count."""
+    captured_stock = {"count": None}
+
+    def handle_response(response):
+        if captured_stock["count"] is not None:
+            return
+        if "firstcry.com" not in response.url:
+            return
+        content_type = response.headers.get("content-type", "")
+        if "application/json" not in content_type and "text/plain" not in content_type:
+            return
+        try:
+            data = response.json()
+            found = find_stock_in_json(data)
+            if found is not None:
+                captured_stock["count"] = found
+        except Exception:
+            pass
+
+    page.on("response", handle_response)
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        page.wait_for_timeout(2000)
+    except Exception as e:
+        print(f"Could not fetch stock for {url}: {e}")
+    finally:
+        page.remove_listener("response", handle_response)
+
+    if captured_stock["count"] is None:
+        try:
+            html = page.content()
+            match = re.search(
+                r'"(?:StockCount|AvailableQty|AvailableStock|stockCount|Inventory|Qty)"\s*:\s*(\d+)',
+                html,
+            )
+            if match:
+                captured_stock["count"] = int(match.group(1))
+        except Exception:
+            pass
+
+    return captured_stock["count"]
+
+
 def scan_firstcry():
     currently_in_stock = {}
+    previously_seen = load_seen()
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -141,17 +209,32 @@ def scan_firstcry():
             except Exception as e:
                 print(f"Error scanning {catalog_url}: {e}")
 
+        new_hits = [
+            (url, title)
+            for url, title in currently_in_stock.items()
+            if url not in previously_seen
+        ]
+
+        if new_hits:
+            detail_page = context.new_page()
+            detail_page.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.resource_type in ["image", "media", "font"]
+                else route.continue_(),
+            )
+            for url, title in new_hits:
+                stock_count = fetch_exact_stock(detail_page, url)
+                stock_label = str(stock_count) if stock_count is not None else "Available (Count hidden)"
+                print(f"[NEW HIT | Stock: {stock_label}] {title}")
+                send_telegram(
+                    f"🚨 Hot Wheels In Stock (PIN {PINCODE})!\n\n"
+                    f"🏎️ {title}\n"
+                    f"📦 Exact Stock: {stock_label}\n"
+                    f"🔗 {url}"
+                )
+
         browser.close()
-
-    previously_seen = load_seen()
-    new_hits = [
-        (url, title)
-        for url, title in currently_in_stock.items()
-        if url not in previously_seen
-    ]
-
-    for url, title in new_hits:
-        send_telegram(f"🚨 Hot Wheels In Stock (PIN {PINCODE})!\n\n🏎️ {title}\n🔗 {url}")
 
     save_seen(set(currently_in_stock.keys()))
     print(f"Scan complete. Matches in stock: {len(currently_in_stock)} | New alerts sent: {len(new_hits)}")
