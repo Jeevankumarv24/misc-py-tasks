@@ -1,0 +1,41 @@
+name: FirstCry Sniper (1-Min Loop)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  snipe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install requests playwright
+          playwright install chromium
+
+      - name: Run 1-minute sniper loop
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python sniper.py
+
+      - name: Save seen_sniper.json
+        run: |
+          if [ -f seen_sniper.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add seen_sniper.json
+            if ! git diff --staged --quiet; then
+              git commit -m "Update sniper state"
+              git pull --rebase origin main
+              git push
+            fi
+          fi
