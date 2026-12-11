@@ -7,7 +7,7 @@ from playwright.sync_api import sync_playwright
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
-PINCODE = "500090"  # Change to your exact 6-digit Hyderabad PIN code
+PINCODE = "500090"
 STATE_FILE = "seen.json"
 
 CATALOG_URLS = [
@@ -22,11 +22,6 @@ BRAND_KEYWORDS = [
     "f1", "formula 1", "williams", "red bull", "mustang", "corvette",
     "car culture", "team transport", "boulevard", "premium", "silver series"
 ]
-
-STOCK_KEYS = {
-    "stockcount", "availablestock", "availableqty", "stockqty",
-    "inventory", "qty", "quantity", "maxqty", "stock", "availablequantity"
-}
 
 
 def load_seen():
@@ -71,7 +66,7 @@ def load_all_products(page):
     prev_count = 0
     stagnant_rounds = 0
 
-    for _ in range(30):  # Max 30 scroll rounds (~600 items capacity)
+    for _ in range(30):
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         page.wait_for_timeout(1500)
 
@@ -93,68 +88,36 @@ def load_all_products(page):
             prev_count = current_count
 
 
-def find_stock_in_json(obj):
-    """Recursively searches a JSON response for an integer stock count."""
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k.lower() in STOCK_KEYS:
-                if isinstance(v, int) and v >= 0:
-                    return v
-                if isinstance(v, str) and v.isdigit():
-                    return int(v)
-            res = find_stock_in_json(v)
-            if res is not None:
-                return res
-    elif isinstance(obj, list):
-        for item in obj:
-            res = find_stock_in_json(item)
-            if res is not None:
-                return res
+def extract_rqty_from_html(html, url):
+    """Extracts the exact Rqty for the specific product ID in the URL."""
+    pid_match = re.search(r"/(\d+)/product-detail", url)
+    if pid_match:
+        pid = pid_match.group(1)
+        block_match = re.search(rf'"{pid}"\s*:\s*\{{[^}}]*"Rqty"\s*:\s*(\d+)', html)
+        if block_match:
+            return int(block_match.group(1))
+        idx = html.find(f'"{pid}"')
+        if idx != -1:
+            snippet = html[idx : idx + 2000]
+            rqty_match = re.search(r'"Rqty"\s*:\s*(\d+)', snippet)
+            if rqty_match:
+                return int(rqty_match.group(1))
+
+    fallback = re.search(r'"Rqty"\s*:\s*(\d+)', html)
+    if fallback:
+        return int(fallback.group(1))
     return None
 
 
 def fetch_exact_stock(page, url):
-    """Opens a product page briefly to intercept its exact stock count."""
-    captured_stock = {"count": None}
-
-    def handle_response(response):
-        if captured_stock["count"] is not None:
-            return
-        if "firstcry.com" not in response.url:
-            return
-        content_type = response.headers.get("content-type", "")
-        if "application/json" not in content_type and "text/plain" not in content_type:
-            return
-        try:
-            data = response.json()
-            found = find_stock_in_json(data)
-            if found is not None:
-                captured_stock["count"] = found
-        except Exception:
-            pass
-
-    page.on("response", handle_response)
+    """Opens a product page briefly to extract Rqty from embedded JSON."""
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=25000)
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(1500)
+        return extract_rqty_from_html(page.content(), url)
     except Exception as e:
         print(f"Could not fetch stock for {url}: {e}")
-    finally:
-        page.remove_listener("response", handle_response)
-
-    if captured_stock["count"] is None:
-        try:
-            html = page.content()
-            match = re.search(
-                r'"(?:StockCount|AvailableQty|AvailableStock|stockCount|Inventory|Qty)"\s*:\s*(\d+)',
-                html,
-            )
-            if match:
-                captured_stock["count"] = int(match.group(1))
-        except Exception:
-            pass
-
-    return captured_stock["count"]
+        return None
 
 
 def scan_firstcry():
