@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 import requests
 from playwright.sync_api import sync_playwright
@@ -9,7 +10,6 @@ CHAT_ID = os.environ["CHAT_ID"]
 PINCODE = "500090"
 STATE_FILE = "seen_sniper.json"
 
-# Paste your exact FirstCry product links here
 TARGET_URLS = [
     "https://www.firstcry.com/hot-wheels/hot-wheels-die-cast-toy-car-subaru-176-250-impreza-wrx-free-wheel-model-blue/24247506/product-detail",
     "https://www.firstcry.com/hot-wheels/hot-wheels-free-wheel-die-cast-1983-porsche-928s-171-250-toy-car-black/23074617/product-detail",
@@ -32,6 +32,12 @@ TARGET_URLS = [
 
 LOOPS = 4          # 4 checks per 5-minute workflow run (~1 check every 60s)
 INTERVAL_SEC = 60  # Seconds between each pass
+
+# Common JSON keys FirstCry / e-commerce APIs use for exact inventory
+STOCK_KEYS = {
+    "stockcount", "availablestock", "availableqty", "stockqty",
+    "inventory", "qty", "quantity", "maxqty", "stock", "availablequantity"
+}
 
 
 def load_seen():
@@ -69,22 +75,73 @@ def set_pincode(page, pincode):
         print(f"PIN setup skipped: {e}")
 
 
+def find_stock_in_json(obj):
+    """Recursively searches a JSON response for an integer stock count."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.lower() in STOCK_KEYS:
+                if isinstance(v, int) and v >= 0:
+                    return v
+                if isinstance(v, str) and v.isdigit():
+                    return int(v)
+            res = find_stock_in_json(v)
+            if res is not None:
+                return res
+    elif isinstance(obj, list):
+        for item in obj:
+            res = find_stock_in_json(item)
+            if res is not None:
+                return res
+    return None
+
+
 def check_product_in_stock(page, url):
-    page.goto(url, wait_until="domcontentloaded", timeout=25000)
-    page.wait_for_timeout(1500)
+    captured_stock = {"count": None}
+
+    def handle_response(response):
+        # Only inspect JSON API responses from FirstCry
+        if captured_stock["count"] is not None:
+            return
+        if "firstcry.com" not in response.url:
+            return
+        content_type = response.headers.get("content-type", "")
+        if "application/json" not in content_type and "text/plain" not in content_type:
+            return
+        try:
+            data = response.json()
+            found = find_stock_in_json(data)
+            if found is not None:
+                captured_stock["count"] = found
+        except Exception:
+            pass
+
+    page.on("response", handle_response)
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        page.wait_for_timeout(2000)
+    finally:
+        page.remove_listener("response", handle_response)
 
     body_text = page.locator("body").inner_text().upper()
     title = (page.title() or url).split("|")[0].strip()
 
-    # Check if product is unavailable or out of stock
+    # Fallback: check embedded page scripts if network JSON didn't expose it
+    if captured_stock["count"] is None:
+        html = page.content()
+        match = re.search(
+            r'"(?:StockCount|AvailableQty|AvailableStock|stockCount|Inventory|Qty)"\s*:\s*(\d+)',
+            html,
+        )
+        if match:
+            captured_stock["count"] = int(match.group(1))
+
     if any(x in body_text for x in ["OUT OF STOCK", "NOTIFY ME", "CURRENTLY UNAVAILABLE", "NO PRODUCT FOUND"]):
-        return False, title
+        return False, title, 0
 
-    # Confirm an active "ADD TO CART" / "BUY NOW" button exists
     if "ADD TO CART" in body_text or "BUY NOW" in body_text:
-        return True, title
+        return True, title, captured_stock["count"]
 
-    return False, title
+    return False, title, 0
 
 
 def run_sniper():
@@ -116,14 +173,20 @@ def run_sniper():
 
             for url in TARGET_URLS:
                 try:
-                    in_stock, title = check_product_in_stock(page, url)
-                    status = "IN STOCK" if in_stock else "OOS"
+                    in_stock, title, stock_count = check_product_in_stock(page, url)
+                    stock_label = str(stock_count) if stock_count is not None else "Available (Count hidden)"
+                    status = f"IN STOCK ({stock_label})" if in_stock else "OOS"
                     print(f"[{status}] {title}")
 
                     if in_stock:
                         currently_in_stock.add(url)
                         if url not in previously_seen:
-                            send_telegram(f"🚨 SNIPER ALERT (PIN {PINCODE})!\n\n🏎️ {title}\n🔗 {url}")
+                            send_telegram(
+                                f"🚨 SNIPER ALERT (PIN {PINCODE})!\n\n"
+                                f"🏎️ {title}\n"
+                                f"📦 Exact Stock: {stock_label}\n"
+                                f"🔗 {url}"
+                            )
                 except Exception as e:
                     print(f"[ERROR] {url}: {e}")
 
