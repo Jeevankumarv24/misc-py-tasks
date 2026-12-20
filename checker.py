@@ -11,8 +11,7 @@ PINCODE = "500090"
 STATE_FILE = "seen.json"
 
 CATALOG_URLS = [
-    "https://www.firstcry.com/hot-wheels/0/0/113?sort=NewArrivals",
-    "https://www.firstcry.com/hot-wheels/0/0/113",
+    "https://www.firstcry.com/hotwheels/5/0/113?sort=bestseller&q=autosuggest#sale=5&brandid=113&searchstring=brand@~94@@@1@0@20@0@@@@~7973@@@@@@@@@@@@@@@@&rating=&sort=bestseller&&vi=four&pmonths=&cgen=&skills=&measurement=&material=&curatedcollections=&Color=&Age=&gender=&ser=&premium=&deliverytype=&authors=&book=&character=&collections=&format=&genre=&booklanguage=&publication=&skill=&PageNo=1&scrollPos=654&pview=&tc=201",
 ]
 
 BRAND_KEYWORDS = [
